@@ -81,6 +81,7 @@ class Wiring:
         monkeypatch.setattr(nekopower_mount, "_updates_worker", None)
         nekopower_mount.hud.clear()
         nekopower_mount._asked.clear()
+        nekopower_mount._familiar_unread.clear()
         api_runtime._turn_checks_seen.clear()
         mount.reset_for_tests()
         mount.configure(
@@ -1973,12 +1974,21 @@ def builtins(monkeypatch: Any) -> Any:
     monkeypatch.setattr(
         _shared.Modules,
         "agent_flags",
-        {"computer_use_enabled": True, "browser_use_enabled": True, "user_plugin_enabled": True},
+        {
+            "computer_use_enabled": True,
+            "browser_use_enabled": True,
+            "headless_browser_enabled": True,
+            "user_plugin_enabled": True,
+        },
     )
     monkeypatch.setattr(
         _shared.Modules,
         "capability_cache",
-        {"computer_use": {"ready": True, "reason": ""}, "browser_use": {"ready": True, "reason": ""}},
+        {
+            "computer_use": {"ready": True, "reason": ""},
+            "browser_use": {"ready": True, "reason": ""},
+            "headless_browser": {"ready": True, "reason": ""},
+        },
     )
     monkeypatch.setattr(_shared.Modules, "agent_bridge", bridge)
     monkeypatch.setattr(_shared.Modules, "_background_tasks", set())
@@ -1986,6 +1996,7 @@ def builtins(monkeypatch: Any) -> Any:
     # Neither a desktop nor a browser exists in a test run.
     monkeypatch.setattr(nekopower_builtins.provider, "_desktop", None)
     monkeypatch.setattr(nekopower_builtins.provider, "_browser", None)
+    monkeypatch.setattr(nekopower_builtins.provider, "_headless_browser", None)
     # A use is counted in the usage statistics; a test run must not add to them.
     counted: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr("utils.instrument.counter", lambda name, value=1, **dims: counted.append((name, dims)))
@@ -2007,7 +2018,7 @@ def builtins(monkeypatch: Any) -> Any:
     nekopower_mount.hud.clear()
 
 
-KEYBOARD, BROWSER = "keyboard_mouse", "browser"
+KEYBOARD, BROWSER, HEADLESS_BROWSER = "keyboard_mouse", "browser", "headless_browser"
 
 
 def test_a_group_is_available_while_both_switches_are_on_and_its_check_passed(builtins):
@@ -2081,22 +2092,31 @@ def test_something_that_is_not_a_group_is_not_available(builtins):
     assert builtins.module._state("") == (False, "unknown")
 
 
-def test_the_provider_lists_the_computer_tool_and_the_fifteen_browser_tools(builtins):
-    from config.prompts.prompts_nekopower_builtin import BROWSER_TOOL_NAMES
+def test_the_provider_lists_the_computer_tool_and_the_seventeen_browser_tools(builtins):
+    from config.prompts.prompts_nekopower_builtin import BROWSER_TOOL_NAMES, HEADLESS_BROWSER_TOOL_NAMES
     from nekopower.builtin.provider import BuiltinToolProvider
 
     assert isinstance(builtins.provider, BuiltinToolProvider)
 
     listed = builtins.provider.available()
 
-    assert len(BROWSER_TOOL_NAMES) == 15 and all(name.startswith("browser_") for name in BROWSER_TOOL_NAMES)
-    assert [(item.id, item.group) for item in listed] == [("builtin:keyboard_mouse:computer", KEYBOARD)] + [
-        (f"builtin:browser:{name}", BROWSER) for name in BROWSER_TOOL_NAMES
-    ]
-    assert [item.tool_name for item in listed] == ["computer", *BROWSER_TOOL_NAMES]
+    assert len(BROWSER_TOOL_NAMES) == 17 and all(name.startswith("browser_") for name in BROWSER_TOOL_NAMES)
+    assert len(HEADLESS_BROWSER_TOOL_NAMES) == 17 and all(
+        name.startswith("headless_") for name in HEADLESS_BROWSER_TOOL_NAMES
+    )
+    assert [(item.id, item.group) for item in listed] == (
+        [("builtin:keyboard_mouse:computer", KEYBOARD)]
+        + [(f"builtin:browser:{name}", BROWSER) for name in BROWSER_TOOL_NAMES]
+        + [(f"builtin:headless_browser:{name}", HEADLESS_BROWSER) for name in HEADLESS_BROWSER_TOOL_NAMES]
+    )
+    assert [item.tool_name for item in listed] == ["computer", *BROWSER_TOOL_NAMES, *HEADLESS_BROWSER_TOOL_NAMES]
     assert all(item.available and item.unavailable_reason == "" for item in listed)
     # The ones that work from a picture, for a model that can see it.
-    assert [item.tool_name for item in listed if item.needs_images] == ["computer", "browser_take_screenshot"]
+    assert [item.tool_name for item in listed if item.needs_images] == [
+        "computer",
+        "browser_take_screenshot",
+        "headless_take_screenshot",
+    ]
 
 
 def test_the_listed_tools_carry_the_state_of_their_group_as_it_is_right_now(builtins, monkeypatch):
@@ -2114,11 +2134,26 @@ def test_the_listed_tools_carry_the_state_of_their_group_as_it_is_right_now(buil
     assert by_group == {
         KEYBOARD: {(False, "switched off")},
         BROWSER: {(False, "not ready (AGENT_BROWSER_NOT_FOUND)")},
+        HEADLESS_BROWSER: {(False, "switched off")},
     }
 
     # Nothing is remembered: the next listing reads the switches again.
-    monkeypatch.setattr(builtins.modules, "agent_flags", {"computer_use_enabled": True, "browser_use_enabled": True})
+    monkeypatch.setattr(
+        builtins.modules,
+        "agent_flags",
+        {"computer_use_enabled": True, "browser_use_enabled": True, "headless_browser_enabled": True},
+    )
+    monkeypatch.setattr(
+        builtins.modules,
+        "capability_cache",
+        {
+            "computer_use": {"ready": True},
+            "browser_use": {"ready": False, "reason": "AGENT_BROWSER_NOT_FOUND"},
+            "headless_browser": {"ready": True},
+        },
+    )
     assert {item.available for item in builtins.provider.available() if item.group == KEYBOARD} == {True}
+    assert {item.available for item in builtins.provider.available() if item.group == HEADLESS_BROWSER} == {True}
 
 
 async def test_a_call_of_a_group_that_is_switched_off_is_refused_without_touching_anything(builtins, monkeypatch):
@@ -2310,7 +2345,7 @@ async def test_the_host_is_given_the_tools_and_tells_this_process_who_uses_them(
     assert [item.tool_name for item in host.registry.builtins()] == [
         item.tool_name for item in builtins.provider.available()
     ]
-    assert len(host.registry.builtins()) == 16
+    assert len(host.registry.builtins()) == 35
 
     # A commission that occupies a group is known here, and the banner is told.
     assert await host.leases.acquire(BROWSER, commission.id, title="订票") is None
@@ -2690,6 +2725,65 @@ async def test_a_stop_without_a_commission_named_answers_as_it_always_did(wiring
     assert answer == {"success": True, "stopped": [booking]}
 
 
+async def test_multiple_commissions_using_the_browser_are_reported_and_stopped_independently(
+    wiring, builtins, monkeypatch
+):
+    host = wiring.host_mount.get_host()
+    first, second = await _working(host, "订机票"), await _working(host, "查酒店")
+    builtins.module.on_builtin_activity(BROWSER, "started", first)
+    builtins.module.on_builtin_activity(BROWSER, "started", second)
+
+    activity = await wiring.runtime.builtin_activity()
+    assert [item["commission_id"] for item in activity["activity"]] == [first, second]
+
+    # Stopping one named commission leaves the other running in the browser.
+    aborted = _spy_on_abort(host, monkeypatch)
+    one = await wiring.runtime.stop_builtin({"group": BROWSER, "commission_id": first})
+    assert one == {
+        "success": True,
+        "stopped": [first],
+        "not_stopped": [{"group": BROWSER, "commission_id": second}],
+    }
+    assert aborted == [(first, "Stopped with Esc")]
+    assert (await host.ledger.get(first)).status == "cancelled"
+    assert (await host.ledger.get(second)).status == "working"
+
+    # Stopping the browser group without a commission_id stops all remaining browser occupants.
+    builtins.module.on_builtin_activity(BROWSER, "ended", first)
+    third = await _working(host, "查天气")
+    builtins.module.on_builtin_activity(BROWSER, "started", third)
+    both = await wiring.runtime.stop_builtin({"group": BROWSER})
+    assert both == {"success": True, "stopped": [second, third]}
+    assert (await host.ledger.get(second)).status == "cancelled"
+    assert (await host.ledger.get(third)).status == "cancelled"
+
+
+async def test_browser_ending_the_latest_concurrent_occupant_reannounces_remaining_occupant(builtins):
+    builtins.module.on_builtin_activity(BROWSER, "started", "c1")
+    builtins.module.on_builtin_activity(BROWSER, "started", "c2")
+    builtins.module.on_builtin_activity(BROWSER, "ended", "c2")
+
+    assert builtins.module.occupants(BROWSER) == ["c1"]
+    assert [(event["activity"]["state"], event["activity"]["commission_id"]) for event in await builtins.sent()] == [
+        ("started", "c1"),
+        ("started", "c2"),
+        ("ended", "c2"),
+        ("started", "c1"),
+    ]
+    # Re-announcing c1 does not double-count browser usage.
+    assert len(builtins.counted) == 2
+
+    builtins.module.on_builtin_activity(BROWSER, "ended", "c1")
+    assert builtins.module.occupants(BROWSER) == []
+    assert [(event["activity"]["state"], event["activity"]["commission_id"]) for event in await builtins.sent()] == [
+        ("started", "c1"),
+        ("started", "c2"),
+        ("ended", "c2"),
+        ("started", "c1"),
+        ("ended", "c1"),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Which browser the browser tools use: the settings routes
 # ---------------------------------------------------------------------------
@@ -2738,6 +2832,16 @@ async def test_the_browser_settings_start_as_the_defaults_with_the_browsers_foun
         "settings": {"mode": "own_profile", "executable": None, "headless": False},
         "modes": browser_settings.modes,
         "browsers": browser_settings.browsers,
+        "status": {
+            "open": False,
+            "connected": False,
+            "owned": False,
+            "attached": False,
+            "mode": None,
+            "pages": 0,
+            "pending_close": False,
+        },
+        "fallback_available": False,
     }
     # Reading writes nothing and closes nothing.
     assert not browser_settings.file.exists()
@@ -2754,6 +2858,16 @@ async def test_changing_the_browser_settings_saves_them_and_closes_the_browser_t
         "settings": {"mode": "attach", "executable": None, "headless": False},
         "modes": browser_settings.modes,
         "browsers": browser_settings.browsers,
+        "status": {
+            "open": False,
+            "connected": False,
+            "owned": False,
+            "attached": False,
+            "mode": None,
+            "pages": 0,
+            "pending_close": False,
+        },
+        "fallback_available": False,
     }
     assert json.loads(browser_settings.file.read_text(encoding="utf-8")) == {
         "version": 1,
@@ -2762,9 +2876,9 @@ async def test_changing_the_browser_settings_saves_them_and_closes_the_browser_t
         "headless": False,
     }
     assert (await browser_settings.runtime.get_browser_settings())["settings"]["mode"] == "attach"
-    # The next call starts a browser anew, with the new settings. What the
-    # switch shows is not touched.
-    assert await browser_settings.closed() == [{"update_capability": False}]
+    # The next call starts the visible browser anew, with the new settings, leaving headless alone.
+    # What the switches show is not touched.
+    assert await browser_settings.closed() == [{"track": "browser", "update_capability": False}]
 
 
 async def test_a_change_of_one_setting_keeps_the_others(browser_settings, tmp_path):
@@ -3020,3 +3134,153 @@ async def test_the_console_reads_the_switches_without_using_up_the_notification_
     assert hidden["switches"]["task_hud_visible"] is False
     # ``/agent/state`` hands the notification out once; this does not take it from the main page.
     assert wiring.shared.Modules.notification == "AGENT_BU_UNAVAILABLE"
+
+
+# -- who works on a task, and its level (design section 17.24) ------------------
+
+
+async def test_the_card_of_a_task_says_which_familiar_works_on_it_and_what_level_it_has(wiring):
+    from nekopower.host import mount
+
+    host = mount.get_host()
+    errand = await host.ledger.create_session(name="errand", lanlan_name="Lan", kind="single", preset="scout", title="links")
+    seen: list[tuple[Any, Any]] = []
+    for title in ("one", "two", "three"):
+        row, _ = await host.ledger.create(
+            lanlan_name="Lan", title=title, dispatch_text=title, source="dispatch", route="task_agent", session_id=errand.id
+        )
+        await host.ledger.transition(row.id, "working")
+        await wait_until(lambda: any(task["status"] == "running" for task in wiring.updates(row.id)), what="the start")
+        running = [task for task in wiring.updates(row.id) if task["status"] == "running"][-1]
+        await host.ledger.transition(row.id, "done")
+        await wait_until(lambda: any(task["status"] == "completed" for task in wiring.updates(row.id)), what="the end")
+        done = wiring.updates(row.id)[-1]
+        seen.append((running["familiar"], done["familiar"]))
+        # What a page is given when it asks for the tasks says the same.
+        assert wiring.mount_module.hud.get(row.id)["familiar"] == done["familiar"]
+
+    def card(level: int, leveled: bool) -> dict[str, Any]:
+        return {
+            "session_id": errand.id, "preset": "scout", "title": "links", "level": level, "leveled": leveled,
+            "reached": level if leveled else None,
+        }
+
+    assert seen == [
+        (card(1, False), card(2, True)),
+        (card(2, False), card(2, False)),
+        (card(2, False), card(3, True)),
+    ]
+
+    # One no familiar works on is said so, and a plugin's task says nothing of one.
+    alone, _ = await host.ledger.create(lanlan_name="Lan", title="alone", dispatch_text="alone", source="dispatch", route="task_agent")
+    await host.ledger.transition(alone.id, "working")
+    await wait_until(lambda: any(task["status"] == "running" for task in wiring.updates(alone.id)), what="the start")
+    assert wiring.updates(alone.id)[-1]["familiar"] is None
+    undecided, _ = await host.ledger.create(lanlan_name="Lan", title="undecided", dispatch_text="undecided", source="dispatch")
+    await wait_until(lambda: bool(wiring.updates(undecided.id)), what="the task")
+    assert wiring.updates(undecided.id)[-1]["type"] == "task" and "familiar" not in wiring.updates(undecided.id)[-1]
+
+
+def test_who_works_on_a_task_is_kept_with_it_until_it_is_read_anew():
+    from app.agent_server.nekopower_mount import HudTasks
+
+    view = HudTasks()
+    view.update(_commission())
+    view._tasks["c1"]["familiar"] = {"session_id": "s", "preset": "scout", "title": "", "level": 4, "leveled": False}
+    after = view.update(_commission(status="done", ended_at=1_700_000_050.0))
+    assert after["familiar"]["level"] == 4
+    # A plugin's task has none to keep.
+    view.update(_commission(id="c2", route="plugin", plugin_id="weather", entry_id="today"))
+    assert "familiar" not in view.get("c2")
+
+
+async def test_a_task_an_earlier_process_left_is_shown_with_who_works_on_it(wiring, tmp_path):
+    from nekopower.host.ledger import Ledger
+
+    earlier = Ledger(tmp_path / "nekopower" / "ledger.db")
+    errand = await earlier.create_session(name="errand", lanlan_name="Lan", kind="single", preset="scout", title="links")
+    rows = []
+    for title, status in (("found the links", "done"), ("stuck on one", "blocked")):
+        row, _ = await earlier.create(
+            lanlan_name="Lan", title=title, dispatch_text=title, source="dispatch", route="task_agent", session_id=errand.id
+        )
+        await earlier.transition(row.id, "working")
+        await earlier.transition(row.id, status)
+        rows.append(row)
+    await earlier.close()
+
+    await wiring.mount_module.ready_host()
+
+    # Before anything of it changes: a page that asks for the tasks is told who works on it.
+    assert wiring.mount_module.hud.get(rows[1].id)["familiar"] == {
+        "session_id": errand.id, "preset": "scout", "title": "links", "level": 2, "leveled": False, "reached": None,
+    }
+    assert wiring.mount_module.hud.get(rows[0].id) is None
+
+
+async def test_reading_who_works_on_a_task_fails_and_what_was_left_is_taken_in_all_the_same(wiring, tmp_path, monkeypatch):
+    from nekopower.host import mount
+    from nekopower.host.ledger import Ledger
+
+    earlier = Ledger(tmp_path / "nekopower" / "ledger.db")
+    errand = await earlier.create_session(name="errand", lanlan_name="Lan", kind="single", preset="scout")
+    rows = []
+    for title in ("stuck on one", "stuck on another"):
+        row, _ = await earlier.create(
+            lanlan_name="Lan", title=title, dispatch_text=title, source="dispatch", route="task_agent", session_id=errand.id
+        )
+        await earlier.transition(row.id, "working")
+        await earlier.transition(row.id, "blocked")
+        rows.append(row)
+    await earlier.close()
+    host = mount.get_host()
+    read = host.familiar_of
+    failing = [rows[0].id]
+
+    async def breaks(commission_id: str) -> Any:
+        if commission_id in failing:
+            raise RuntimeError("the ledger is busy")
+        return await read(commission_id)
+
+    monkeypatch.setattr(host, "familiar_of", breaks)
+    await wiring.mount_module.ready_host()
+
+    # Both tasks are in view and the host is in use; the one that could not be read says nobody.
+    assert wiring.mount_module._filled_from is host
+    assert wiring.mount_module.hud.get(rows[0].id)["familiar"] is None
+    assert wiring.mount_module.hud.get(rows[1].id)["familiar"]["preset"] == "scout"
+    # A page that asks for the tasks while it still fails changes nothing, and builds nothing anew.
+    await wiring.mount_module.restore_hud()
+    assert wiring.mount_module.hud.get(rows[0].id)["familiar"] is None
+    assert wiring.mount_module._familiar_unread == {rows[0].id}
+    # Once it can be read, the next page that asks is told, with nothing of the task changing.
+    failing.clear()
+    await wiring.mount_module.restore_hud()
+    assert wiring.mount_module.hud.get(rows[0].id)["familiar"]["preset"] == "scout"
+    assert wiring.mount_module._familiar_unread == set() and wiring.updates(rows[0].id) == []
+    # A reading that fails as the task changes is tried again the same way; meanwhile the card
+    # goes on naming the familiar that was read to work on it, and is not told there is none.
+    failing.append(rows[0].id)
+    await host.ledger.transition(rows[0].id, "queued")
+    await wait_until(lambda: bool(wiring.updates(rows[0].id)), what="the change")
+    assert wiring.mount_module._familiar_unread == {rows[0].id}
+    assert wiring.updates(rows[0].id)[-1]["familiar"]["preset"] == "scout"
+    assert wiring.mount_module.hud.get(rows[0].id)["familiar"]["preset"] == "scout"
+    # A task queued before a later reading came in carries who was read then: when its own
+    # reading fails, what the view holds now stands, and not what the task carried.
+    sent = len(wiring.updates(rows[0].id))
+    stale = wiring.mount_module.hud.get(rows[0].id)
+    stale["familiar"] = {**stale["familiar"], "title": "an earlier reading"}
+    wiring.mount_module._queue_update(stale)
+    await wait_until(lambda: len(wiring.updates(rows[0].id)) > sent, what="the queued task")
+    assert wiring.updates(rows[0].id)[-1]["familiar"]["title"] == ""
+    assert wiring.mount_module.hud.get(rows[0].id)["familiar"]["title"] == ""
+    # It is read anew with the next change of the task: a change that comes after this, and a
+    # reading that goes through.
+    failing.clear()
+    sent = len(wiring.updates(rows[0].id))
+    await host.ledger.transition(rows[0].id, "working")
+    await wait_until(lambda: len(wiring.updates(rows[0].id)) > sent, what="the reading")
+    assert wiring.mount_module._familiar_unread == set()
+    assert wiring.updates(rows[0].id)[-1]["familiar"]["preset"] == "scout"
+    assert wiring.mount_module.hud.get(rows[0].id)["familiar"]["preset"] == "scout"

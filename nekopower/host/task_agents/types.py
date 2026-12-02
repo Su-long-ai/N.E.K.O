@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import threading
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
@@ -38,6 +40,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger("nekopower.host.task_agents")
 
 LEAD_NAME = "lead"
+_VOICE_ASR_TOLERANCE_NOTE = (
+    "[Voice-transcribed request: minor homophones or missing punctuation may come from "
+    "speech recognition; infer intended local paths or commands carefully.]"
+)
 WEB_SEARCH_PLUGIN_ID = "web_search"
 WEB_SEARCH_ENTRY_ID = "search"
 _WEB_SEARCH_PARALLEL = 3
@@ -82,11 +88,16 @@ _ASK_NOT_ASKED_REASON = "not asked after all"
 # Not those that ended otherwise: their sessions are theirs to keep.
 _STOPPABLE_CHILD_STATUSES = ACTIVE_STATUSES | {"cancelled"}
 # Tools a task agent that another task agent started is not offered: it
-# starts none itself, writes to its own team only (and asks other sessions
-# nothing), and hands its result back when its part is done instead of
-# waiting to be woken. The same holds for a copy of a session that answers a
-# question (``_cb_session_ask``), which is started under the one that asked.
-_CHILD_DISABLED_TOOLS = ("subagent", "message_session", "schedule_wake", "ask_session")
+# starts none itself, writes to no other session (and asks none anything),
+# hands its result back when its part is done instead of waiting to be
+# woken, and proposes no change to who works on a project (``staff``, a
+# group of ``more_tools``). The same holds for a copy of a session that
+# answers a question (``_cb_session_ask``), which is started under the one
+# that asked. What it keeps of ``more_tools`` is what finds and reads other
+# sessions. (Without ``subagent`` it has none of what looks after task
+# agents, and it says nothing to the one that started it before it hands
+# back: one result, at the end.)
+_CHILD_DISABLED_TOOLS = ("subagent", "message_session", "schedule_wake", "ask_session", "cron", "staff")
 # How many copies of copies are followed back to the session they began with,
 # to open a copy by that one's preset.
 _COPY_CHAIN_MAX = 8
@@ -108,12 +119,11 @@ _USAGE_REASON = "it used as many tokens as one commission may, and the user allo
 # What a note or a wake that waits for a session is dropped with when the
 # session has ended (``Ledger.session_alive``); said to nobody, kept on record.
 _SESSION_ENDED_REASON = "its session has ended"
-# The kinds of session the host sums up while they are idle: all that can be
-# handed a commission again (a session of one commission as well as the
-# leader and the members of a project). Those of a task agent another one
-# started, and copies, are never summed up: they are done with when their
-# part is.
-_IDLE_COMPACT_KINDS = frozenset({"project", "line", "single"})
+# The kinds of session the host sums up while they are idle: long-lived project
+# and line sessions that are reused across commissions. One-off ``single``
+# sessions, helper children, and copies are skipped because most are never
+# resumed, so idle compaction would burn full-price tokens with no payoff.
+_IDLE_COMPACT_KINDS = frozenset({"project", "line"})
 # Added to what is left of the idle time when a timer came due a moment
 # before the ledger had the session idle for long enough: more than the
 # steps of a wall clock, so that the next look is not early again.
@@ -127,7 +137,7 @@ _STILL_WORKING = frozenset({"queued", "working", "waiting_user"})
 # The tools a session changes files with: one opened without all of them changes none
 # (``Template.changes_files`` says the same of a preset). What goes through the gateway
 # (``capability_call``) is not among them: see ``_note_writer``.
-_CHANGING_TOOLS = frozenset({"write", "edit", "bash", "pwsh"})
+_CHANGING_TOOLS = frozenset({"write", "edit", "bash", "pwsh", "monitor"})
 _REPORT_TO_STATUS = {"ready": "done", "blocked": "blocked", "failed": "failed"}
 # The pool the screenshots of every built-in tool are counted in (``TaskAgentSpec.image_pools``).
 SCREENSHOT_POOL = "builtin_screenshots"
@@ -154,6 +164,12 @@ RuntimeFactory = Callable[[Callable[[dict[str, Any]], None], Any], Any]
 # Counts one model request of a task agent against whatever quota applies to
 # its model. Returns False when no request is left; the commission then fails.
 UsageMeter = Callable[[str], Awaitable[bool]]
+# Records billable (non-cached input, output) tokens of one free-tier model
+# response against the daily quota. Returns False once today's quota is reached.
+TokenUsageMeter = Callable[[str, int, int], Awaitable[bool]]
+# Checks whether today's shared free quota still has headroom before the next
+# upstream turn without consuming a request unit. Returns False once exhausted.
+QuotaCheck = Callable[[str], Awaitable[bool]]
 
 
 def _search_queries(arguments: dict[str, Any]) -> tuple[str, ...]:
@@ -245,6 +261,17 @@ class _SessionAction:
 
 
 @dataclass(slots=True)
+class _WorkdirHold:
+    """Active working-directory cleanup hold with its own veto flag and delete lock."""
+
+    key: str
+    aliases: tuple[str, ...]
+    event: asyncio.Event
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    vetoed: bool = False
+
+
+@dataclass(slots=True)
 class _Beside:
     """A queued commission the user is asked about: whether another member is to do it beside the busy one it waits for (``_beside``)."""
 
@@ -259,6 +286,21 @@ class _Beside:
     # Nothing starts in the session until this is seen to (``_handing_back_to``): it came free
     # meanwhile.
     held: bool = False
+    # Asked of a commission that waits for no session yet (whether its project is to get a
+    # leader, ``_ask_for_leader``): not taken back because a session came free.
+    stays: bool = False
+
+
+class _LeaderAsk(Exception):
+    """A commission is not given its session yet: the user is asked first whether its project gets a leader.
+
+    Raised where it would be placed (``_give_session``) with what the
+    rule that was met returned (``families.LeaderWanted``).
+    """
+
+    def __init__(self, wanted: Any) -> None:
+        super().__init__("the user is asked whether the project gets a leader")
+        self.wanted = wanted
 
 
 @dataclass(slots=True)
@@ -272,9 +314,22 @@ class _Session:
     # The message that opens the commission was sent to the session, and no
     # event has yet shown that the session took it.
     opening_sent: bool = False
+    # The preset this start opened the session as, where the first message
+    # tells the task agent that its preset was changed and no event has yet
+    # shown that the session took it: on record as what it was started
+    # under once one does (``_note_started_as``). None otherwise.
+    started_as: str | None = None
+    # Which of the texts sent to the session tells it so, by its number.
+    started_as_with: int = 0
+    # The model this start sends the session to (its ``model_ident``), where its row kept
+    # that its task agent last ran on another (``Session.model_was``) and no event has yet
+    # shown a run of this start at work: on record as where it ran once one does
+    # (``_note_ran_on``). None otherwise.
+    started_on: str | None = None
     # Output permissions of commands still represented in this session’s job registry.
     job_sources: dict[str, tuple[Callable[[], bool], Callable[[], Awaitable[bool]]]] = field(default_factory=dict)
     # Text increments and tool output waiting to be written as one event row.
+    taken: int = 0
     text: list[str] = field(default_factory=list)
     text_size: int = 0
     updates: dict[str, list[str]] = field(default_factory=dict)
@@ -327,6 +382,10 @@ class _Session:
     # Set when the session is closed before its work was given: what was
     # passed on for that work is kept when the session is released.
     keep_notes: bool = False
+    # How often everything had been stopped when this place was taken
+    # (``TaskAgentManager.forget_failed_starts``): a start of it that fails
+    # after another stop is not noted as one that failed in its session.
+    stops_seen: int = 0
     # What this start is to send that came from the user: what an earlier
     # failed start kept, the sentence it was given, what was passed on
     # while it was set up. Sending is not taking: it stays until an event
@@ -337,6 +396,7 @@ class _Session:
     # taken fewer is followed by a run that takes the rest; until that one
     # ends, the earlier one's end is held here and decides nothing.
     sent: int = 0
+    wind_up_notice_num: int | None = None
     held_end: dict[str, Any] | None = None
     # Every text is sent under a number of its own that is never given
     # again (``serial`` counts them), which the runtime says with a
@@ -404,6 +464,8 @@ class _Session:
     # Whether what it sends goes with the built-in free key: only then are
     # its requests counted against the free daily quota (``_charge``).
     free: bool = False
+    # Same for ``model.fallback_model`` when single-hop availability fallback is configured.
+    fallback_free: bool = False
     # Set once the task agent was told to hand over what it has, the user
     # having allowed no more to be used: how many model requests it has left
     # for that. None while it works as usual.
@@ -442,6 +504,20 @@ class _Session:
     # changes files; None until it is opened. What its preset says by now
     # may differ (a template changed since): this is what the run has.
     changes_files: bool | None = None
+    # Set once this session emits its first model output, tool start, usage,
+    # error, or terminal event (or is discarded). Used by ``start_team`` to
+    # briefly stagger sibling members of the same preset so they hit a warm
+    # prompt cache instead of cold-writing N identical prefixes in parallel.
+    first_output: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set when an idle waiting_user runtime is unloaded to free its slot; the
+    # ledger stays in waiting_user and cold-resumes when the user answers.
+    unloaded_for_wait: bool = False
+    # Question id captured while an idle waiting_user unload is in flight, plus
+    # any answer received during the handoff before ``closed`` releases the slot.
+    unloaded_question_id: str = ""
+    unloaded_answer: tuple[str, str | None, dict[str, list[str]] | None, bool] | None = None
+    # Number of waking background jobs/monitors last reported by the runtime.
+    waking_jobs: int = 0
 
 
 # How many ends of runs a session keeps at the most (``_Session.ends``):
@@ -574,6 +650,11 @@ def _withdraw(session: _Session, serial: Any) -> list[int]:
         for key in [key for key, value in session.numbered.items() if value == number]:
             del session.numbered[key]
     wakes = session.handed.pop(number, None) or []
+    if session.started_as is not None and number == session.started_as_with:
+        # The text that tells it of a change of its preset is the one it did not get: it is
+        # not taken to know of it by whatever is taken under that number next, and is told
+        # with its next start.
+        session.started_as = None
     told = session.copies_told.pop(number, None)
     if told:
         session.copies_dropped.extend(told)
@@ -586,6 +667,13 @@ def _withdraw(session: _Session, serial: Any) -> list[int]:
     for key, value in session.numbered.items():
         if value > number:
             session.numbered[key] = value - 1
+    if session.wind_up_notice_num is not None:
+        if session.wind_up_notice_num == number:
+            # Sentinel: the steered wind-up notice itself was refused/withdrawn
+            # and must be re-delivered before consuming wind-up budget.
+            session.wind_up_notice_num = -1
+        elif session.wind_up_notice_num > number:
+            session.wind_up_notice_num -= 1
     session.sent -= 1
     return wakes
 
@@ -608,7 +696,7 @@ def _refusal(session: _Session, event: dict[str, Any]) -> list[int]:
     heard of, and is not the one that was refused. A refusal of anything
     but a text, or with none sent, takes nothing out.
     """
-    if event.get("command") in ("prompt", "steer", "follow_up") and session.sent > 0:
+    if event.get("command") in ("prompt", "steer", "follow_up", "redirect") and session.sent > 0:
         return _withdraw(session, event.get("serial"))
     return []
 
@@ -654,6 +742,84 @@ class _Found(str):
     It is no answer from another session (``_Unsaid``): it goes the way any
     text of the commission goes.
     """
+
+
+class _NonHumanNote(str):
+    """A text sent to a session that did not come from a human user (child result, peer message, or system notice).
+
+    Preserves ``human=False`` provenance across queues, ``_resume``,
+    ``_said_while_handed``, and carried-over starts so automated inputs are
+    never misattributed as human speech after cold restarts.
+    """
+
+
+def preset_change_note(was: str, now: str, template: Any, *, in_dsh: bool) -> str:
+    """Return what a session is told of a change of its preset, with the first message of the start after it.
+
+    In the built-in runtime its system prompt and its tools are the new
+    preset's by then, and it is told so. In dsh the system prompt is the
+    process's, and what a session is told of its role came with its
+    first message: it is told the new role here, and, where its preset
+    is without tools that write files or run commands, that it does not
+    use the ones dsh still offers it (the host cannot keep those from a
+    session there, and it stays in the runtime it was begun in).
+    """
+    from config.prompts import prompts_nekopower_presets as presets
+    from nekopower.host.templates import model_name
+
+    names = {"was": model_name(was), "now": model_name(now)}
+    if not in_dsh:
+        return presets.PRESET_CHANGED.format(**names)
+    said = presets.PRESET_CHANGED_IN_DSH.format(role=template.body or presets.PRESET_CHANGED_NO_ROLE, **names)
+    kept_off = preset_keeps_off_in_dsh(now, template)
+    return f"{said} {kept_off}" if kept_off else said
+
+
+def preset_notes(was: str, now: str, template: Any, *, in_dsh: bool, above: bool, opens: bool) -> list[str]:
+    """Return what the first message of a start says of the session's preset, before anything else; empty for nothing.
+
+    A change of it (``was``: what its task agent last knew itself as,
+    empty when that is what it has), where what was said under the
+    other preset is ``above`` in the conversation that takes the
+    message: a session that holds none of it begins as what it is.
+    And in dsh, with every commission that is opened there (``opens``),
+    that the tools dsh has of its own which the preset is without are
+    not used: nothing but being told holds a session to that there, a
+    template may have come to withhold them since the session's first
+    message, and dsh sums its conversations up by itself. (Said once
+    where the change is told, which says it as well.)
+    """
+    if was and above:
+        return [preset_change_note(was, now, template, in_dsh=in_dsh)]
+    if in_dsh and opens:
+        kept_off = preset_keeps_off_in_dsh(now, template)
+        return [kept_off] if kept_off else []
+    return []
+
+
+def preset_keeps_off_in_dsh(preset: str, template: Any) -> str:
+    """Return what a session in dsh is told of the tools dsh has of its own that its preset is without; empty for none.
+
+    Tools that write or edit files and tools that run commands: the
+    host cannot keep them from a session in dsh, so a session of a
+    preset that is without them is told not to use them, after what it
+    is told of its role (which says it has none).
+    """
+    from config.prompts import prompts_nekopower_presets as presets
+    from nekopower.host.templates import model_name
+
+    withheld = template.withheld()
+    kept_off = [
+        words
+        for tools, words in (
+            (("write", "edit"), presets.PRESET_IN_DSH_FILES),
+            (("bash", "pwsh"), presets.PRESET_IN_DSH_COMMANDS),
+        )
+        if set(tools) <= withheld
+    ]
+    if not kept_off:
+        return ""
+    return presets.PRESET_IN_DSH_KEEPS_OFF.format(what=" or ".join(kept_off), now=model_name(preset))
 
 
 def _shows_work_taken(event: dict[str, Any], sent: int) -> bool:
@@ -869,6 +1035,25 @@ def answer_words(answer: dict[str, Any]) -> str:
     return "; ".join([*labels, *([said] if said else [])])
 
 
+def _label_in_reply(label: str, lowered_reply: str) -> bool:
+    """Match an option ``label`` against ``lowered_reply`` with ASCII word boundaries.
+
+    Prevents short ASCII tokens such as ``"no"`` or ``"1"`` from false-matching
+    inside longer words or numbers (e.g. ``"node"`` or ``"10"``), while keeping
+    natural substring matching for CJK labels that do not use whitespace boundaries.
+    """
+    needle = label.strip().lower()
+    if not needle:
+        return False
+    left_ascii = needle[0].isascii() and (needle[0].isalnum() or needle[0] == "_")
+    right_ascii = needle[-1].isascii() and (needle[-1].isalnum() or needle[-1] == "_")
+    if not left_ascii and not right_ascii:
+        return needle in lowered_reply
+    prefix = r"(?<![a-z0-9_])" if left_ascii else ""
+    suffix = r"(?![a-z0-9_])" if right_ascii else ""
+    return re.search(f"{prefix}{re.escape(needle)}{suffix}", lowered_reply) is not None
+
+
 def build_answers(questions: list[Any], text: str, selected: Any = None) -> dict[str, Any]:
     """Turn the user's reply into the answer shape ``ask_user_question`` expects.
 
@@ -906,11 +1091,27 @@ def build_answers(questions: list[Any], text: str, selected: Any = None) -> dict
             wanted = {str(each).strip() for each in mine} if isinstance(mine, list) else set()
             chosen = [label for label in labels if label.strip() in wanted]
         else:
-            chosen = [label for label in labels if label.lower() in lowered]
+            chosen = [label for label in labels if _label_in_reply(label, lowered)]
         if not question.get("multi_select"):
             chosen = chosen[:1]
         answers.append({"id": str(question.get("id", index)), "selected": chosen, "custom": text})
     return {"answers": answers}
+
+
+# What ends a line besides the ASCII control characters, to ``str.splitlines`` and to a reader: DEL, NEL,
+# the line separator and the paragraph separator.
+_LINE_ENDS = frozenset((0x7F, 0x85, 0x2028, 0x2029))
+
+
+def _said_in_one_line(path: str) -> bool:
+    """Whether a path can be said to a task agent in the host's own words: nothing in it ends a line.
+
+    A directory's name is whatever made it, and may hold a line break
+    (a control character where the file system takes one, a Unicode
+    line separator anywhere): said outside a frame, what follows the
+    break would read as a line of the host's own.
+    """
+    return not any(ord(char) < 32 or ord(char) in _LINE_ENDS for char in path)
 
 
 class _UsageCut:

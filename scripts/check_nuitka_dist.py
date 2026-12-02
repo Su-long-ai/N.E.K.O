@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -67,6 +68,11 @@ _REQUIRED_ASSETS: tuple[tuple[str, str | None], ...] = (
     # Localized character seed directory config/characters/<locale>.json (PR #1282). --include-package=config
     # bundles only .py files and omits this directory; verify at least one locale JSON is present or character seeds fall back to the wrong language for non-default users.
     ("config/characters", "*.json"),
+    # Theme Studio built-in presets (JSON + preview images) are data files that
+    # --include-package=theme_studio does not bundle; without them the panel shows
+    # no built-in themes and /api/theme_studio/presets/* 404s.
+    ("theme_studio/presets", "*.json"),
+    ("theme_studio/presets/images", None),
     ("static", None),
     # Vendored MMD libraries must ship with their upstream license notices.
     ("static/libs", "three-mmd.module.js"),
@@ -100,6 +106,8 @@ _REQUIRED_ASSETS: tuple[tuple[str, str | None], ...] = (
     ("static/pngtuber/yui-lolita", "model.json"),
     ("static/pngtuber/yui-origin", "model.json"),
     ("static/pngtuber/yui-sister", "model.json"),
+    ("static", "pngtuber-catalog.json"),
+    ("static/js/model_manager", "pngtuber-downloads.js"),
     # React chat-window build artifacts (in a gitignored directory); if missing, chat panels in index.html/chat.html return 404.
     # CSS is generated separately by sync-css.mjs and can be missing independently of iife.js, so assert both.
     ("static/react/neko-chat", "neko-chat-window.iife.js"),
@@ -318,6 +326,7 @@ def _check_plugin_tool_python() -> list[str]:
     if str(repository_root) not in sys.path:
         sys.path.insert(0, str(repository_root))
     from plugin.server.infrastructure.plugin_tool_runtime import (
+        _PYTHON_RELEASE_PREFIXES,
         packaged_python_request,
         pinned_uv_version,
     )
@@ -334,7 +343,7 @@ def _check_plugin_tool_python() -> list[str]:
         env.pop(name, None)
     command = [
         uv, "tool", "run", "--no-config", "--from", f"uv=={version}", "uv",
-        "python", "list", request, "--only-downloads", "--output-format", "json", "--no-config",
+        "python", "list", request, "--only-downloads", "--show-urls", "--output-format", "json", "--no-config",
     ]
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=300, env=env)
@@ -344,8 +353,9 @@ def _check_plugin_tool_python() -> list[str]:
         detail = (result.stderr or result.stdout).strip().splitlines()[-1:] or [""]
         if _pypi_lacks_uv_release(version):
             return [
-                f"pinned uv {version} is not published on PyPI; packaged plugin tool preparation "
-                "would fail. Fix PINNED_UV_VERSION in plugin_tool_runtime.py."
+                f"pinned uv {version} is not published (PyPI has no such release); packaged plugin tool "
+                "preparation, which downloads that release from GitHub, would fail. Fix PINNED_UV_VERSION "
+                "in plugin_tool_runtime.py."
             ]
         return _plugin_tool_check_skipped(
             f"uv {version} could not list Python downloads (exit {result.returncode}): {detail[0]}"
@@ -357,16 +367,22 @@ def _check_plugin_tool_python() -> list[str]:
     if not isinstance(downloads, list):
         return _plugin_tool_check_skipped(f"uv {version} printed an unreadable Python download list")
     current = ".".join(str(part) for part in sys.version_info[:3])
-    if not any(
-        isinstance(item, dict)
-        and item.get("implementation") == "cpython"
-        and item.get("version") == current
-        for item in downloads
-    ):
+    listed = [
+        item for item in downloads
+        if isinstance(item, dict) and item.get("implementation") == "cpython" and item.get("version") == current
+    ]
+    if not listed:
         return [
             f"pinned uv {version} cannot download {request}; packaged plugin tool "
             "preparation would fail. Raise PINNED_UV_VERSION in plugin_tool_runtime.py to a uv release "
             "that lists this Python patch (or pin the build's Python patch)."
+        ]
+    if not any(isinstance(item.get("url"), str) and item["url"].startswith(_PYTHON_RELEASE_PREFIXES) for item in listed):
+        # The runtime still installs it then, but uv downloads it from that
+        # host itself, bypassing the plugin market's download routes.
+        return [
+            f"pinned uv {version} lists {request} at a host plugin_tool_runtime.py does not map to GitHub; "
+            "packaged servers would bypass the download routes. Add its prefix to _PYTHON_RELEASE_PREFIXES."
         ]
     return []
 
@@ -395,6 +411,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     issues: list[str] = []
+    optional_root = dist_root / "static/pngtuber"
+    if any((path / ".neko-pngtuber-locks").exists() for path in (optional_root, optional_root.parent)):
+        issues.append("PNGTuber installation lock files must not be bundled")
+    optional_name = r"yui-chibi(?:-[0-9a-f]{16})?"
+    optional_artifact = re.compile(rf"(?:{optional_name}|\.{optional_name}\.backup|\.{optional_name}\.[0-9a-f]{{32}}\.tmp)", re.IGNORECASE)
+    if optional_root.is_dir() and any(optional_artifact.fullmatch(path.name) for path in optional_root.iterdir()):
+        issues.append("optional YUI Chibi assets must not be bundled; use the optional resource download")
     for rel, contains in _REQUIRED_ASSETS:
         problem = _check_asset(dist_root, rel, contains)
         if problem:

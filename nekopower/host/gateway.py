@@ -109,6 +109,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import secrets
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Sequence
@@ -117,7 +118,11 @@ from typing import Any, Protocol
 
 from nekopower.host import call_audit
 from nekopower.host.capabilities import (
+    BROWSER_CLOSED_BY_USER,
+    BROWSER_CLOSED_DURING_CALL_BY_USER,
+    BROWSER_NO_LONGER_OPEN,
     BUILTIN_GROUP_BROWSER,
+    BUILTIN_GROUP_HEADLESS_BROWSER,
     BUILTIN_GROUP_KEYBOARD_MOUSE,
     KIND_BUILTIN,
     Capability,
@@ -130,6 +135,7 @@ from nekopower.host.permissions import (
     DENIED_BY_SETTINGS,
     DENIED_BY_USER,
     ENABLE_BROWSER,
+    ENABLE_HEADLESS_BROWSER,
     ENABLE_KEYBOARD_MOUSE,
     ENABLE_PLUGINS,
     GrantScope,
@@ -247,6 +253,14 @@ class _EnableTarget:
 _ENABLE_TARGETS: tuple[_EnableTarget, ...] = (
     _EnableTarget("browser", ("browser", "browser_use"), "browser", "browser", ENABLE_BROWSER, BUILTIN_GROUP_BROWSER),
     _EnableTarget(
+        BUILTIN_GROUP_HEADLESS_BROWSER,
+        ("headless", "headless_browser", "headless_browser_use"),
+        "headless",
+        "headless_browser",
+        ENABLE_HEADLESS_BROWSER,
+        BUILTIN_GROUP_HEADLESS_BROWSER,
+    ),
+    _EnableTarget(
         BUILTIN_GROUP_KEYBOARD_MOUSE,
         ("desktop", "keyboard_mouse", "computer", "computer_use"),
         "desktop",
@@ -257,6 +271,7 @@ _ENABLE_TARGETS: tuple[_EnableTarget, ...] = (
     _EnableTarget("plugins", ("plugins", "plugin", "user_plugin", "user_plugins"), "plugins", "plugin_entry", ENABLE_PLUGINS, None),
 )
 _ENABLE_NAMES = ", ".join(target.display for target in _ENABLE_TARGETS)
+_UPLOAD_TOOL_NAMES = frozenset({"browser_upload_file", "headless_upload_file"})
 # What a task agent is told when the answer it was given no longer stands (not a refusal of the settings).
 _APPROVAL_STALE = (
     "The earlier approval no longer stands because the run or the settings changed. "
@@ -281,6 +296,10 @@ _OFF_QUERY_WORDS: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
     "browser": (
         frozenset({"browser", "web", "webpage", "website", "url", "http", "https", "site", "tab", "navigate", "html", "chrome", "edge"}),
         ("浏览器", "网页", "网站", "网址"),
+    ),
+    BUILTIN_GROUP_HEADLESS_BROWSER: (
+        frozenset({"browser", "web", "webpage", "website", "url", "http", "https", "site", "tab", "navigate", "html", "chrome", "edge", "headless", "localhost", "dev", "background", "silent"}),
+        ("浏览器", "网页", "网站", "网址", "无头", "静默", "后台"),
     ),
     BUILTIN_GROUP_KEYBOARD_MOUSE: (
         frozenset({"desktop", "computer", "screen", "screenshot", "mouse", "keyboard", "click", "hotkey", "shortcut", "cursor", "window", "gui", "type", "typing"}),
@@ -345,12 +364,34 @@ class _Cleared:
     # The user's agreement to this call opening a browser they closed, if one was needed.
     agreement: Any = None
     grant_id: str | None = None
+    # Secondary permission grant (for example ``outside_read`` on ``browser_upload_file``).
+    extra_grant_id: str | None = None
+    # Approved real path and outside-workdir flag for ``browser_upload_file`` (TOCTOU guard).
+    resolved_upload_path: str | None = None
+    upload_outside: bool = False
     # Drops it when it has waited for its call long enough.
     expiry: asyncio.TimerHandle | None = None
     device_group: str | None = None
+    # True when ``auto`` allowed this call solely because a visible browser window was already open.
+    reused_open_browser: bool = False
     # For a request to turn something on: whether what the user approved still stands, as it was
     # when they were asked (the run it was asked in, and the settings of what it was asked about).
     still_valid: Callable[[], bool] | None = None
+
+
+def _resolve_upload_path(raw_path: str, workdir: str | None) -> tuple[str, bool]:
+    """Resolve a ``browser_upload_file`` path against ``workdir`` and report whether it lies outside. Blocking."""
+    expanded = os.path.expanduser(raw_path)
+    joined = expanded if os.path.isabs(expanded) or not workdir else os.path.join(workdir, expanded)
+    resolved = os.path.realpath(joined)
+    if not workdir:
+        return resolved, True
+    root = os.path.realpath(workdir)
+    try:
+        inside = os.path.commonpath([os.path.normcase(root), os.path.normcase(resolved)]) == os.path.normcase(root)
+    except ValueError:
+        inside = False
+    return resolved, not inside
 
 
 def _call_key(capability_id: str, arguments: dict[str, Any]) -> tuple[str, str]:
@@ -390,6 +431,12 @@ class Grant:
     # how they are used and their tools' definitions. A new token starts
     # without any, as the session it is for may no longer hold them.
     loaded_groups: set[str] = field(default_factory=set)
+    # Lazy groups previously loaded before a compaction, and non-builtin
+    # capability tool names discovered via capability_search or invoked via
+    # capability_call, so post-compaction recovery can restore them without
+    # wasting a TOOL_GROUP_NOT_LOADED or rediscovery round (COMPACT-08).
+    prior_loaded_groups: set[str] = field(default_factory=set)
+    discovered_capabilities: list[str] = field(default_factory=list)
     # The model reply during which each of them was handed over, as the
     # client names its replies (``GATEWAY_REPLY_META_KEY``); nothing for a
     # group handed to a client that names none.
@@ -462,6 +509,8 @@ def _note_compactions(grant: Grant, compactions: int | None) -> None:
     if compactions is None or compactions < grant.folded_at:
         return
     if grant.compactions is not None and compactions != grant.compactions:
+        if grant.loaded_groups:
+            grant.prior_loaded_groups.update(grant.loaded_groups)
         grant.loaded_groups.clear()
         grant.handed_in.clear()
     grant.compactions = compactions
@@ -1038,6 +1087,8 @@ class CapabilityGateway:
         # through the returned declarations, including on simultaneous lists.
         if compactions is not None and compactions > grant.folded_at:
             grant.folded_at = compactions
+            if grant.loaded_groups:
+                grant.prior_loaded_groups.update(grant.loaded_groups)
             grant.loaded_groups.clear()
             grant.handed_in.clear()
             grant.compactions = compactions
@@ -1102,6 +1153,108 @@ class CapabilityGateway:
             listed.append(definition)
             used += cost
         return listed
+
+    @staticmethod
+    def _remember_discovered(grant: Grant, tool_name: str) -> None:
+        from config.nekopower_settings import COMPACTION_DISCOVERED_TOOLS_MAX_ITEMS
+
+        if not tool_name:
+            return
+        if tool_name in grant.discovered_capabilities:
+            grant.discovered_capabilities.remove(tool_name)
+        grant.discovered_capabilities.append(tool_name)
+        if len(grant.discovered_capabilities) > COMPACTION_DISCOVERED_TOOLS_MAX_ITEMS:
+            del grant.discovered_capabilities[:-COMPACTION_DISCOVERED_TOOLS_MAX_ITEMS]
+
+    async def compaction_recovery_context(
+        self,
+        commission_id: str,
+        *,
+        compactions: int | None = None,
+        commit: bool = True,
+        pending_out: list[str] | None = None,
+    ) -> str | None:
+        """Build a compact post-compaction block restoring prior lazy groups and discovered capabilities.
+
+        When ``commit`` is True (default), immediately re-marks recovered lazy
+        built-in groups in ``grant.loaded_groups`` so the first tool call after
+        compaction does not waste a round on ``TOOL_GROUP_NOT_LOADED``. Callers
+        with an acknowledgement round-trip can pass ``commit=False`` and a
+        ``pending_out`` list, then call ``commit_compaction_recovery`` once the
+        runtime acknowledges applying the refreshed context. When ``compactions``
+        is supplied, advances the grant epoch first so sessions without device
+        tools still fold and recover previously loaded lazy groups.
+        """
+        from config.nekopower_settings import (
+            COMPACTION_DISCOVERED_TOOLS_MAX_ITEMS,
+            COMPACTION_DISCOVERED_TOOLS_MAX_TOKENS,
+        )
+        from utils.tokenize import count_tokens
+
+        grant = next((g for g in self._grants.values() if g.commission_id == commission_id), None)
+        if grant is None or grant.reads_only:
+            return None
+        if compactions is not None:
+            _note_compactions(grant, compactions)
+        groups = sorted(grant.prior_loaded_groups - grant.mounted_groups)
+        discovered = list(grant.discovered_capabilities[-COMPACTION_DISCOVERED_TOOLS_MAX_ITEMS:])
+        if not groups and not discovered:
+            return None
+        callable_now = self._offered(grant, await self._registry.callable_by_task_agents())
+        by_name = {item.tool_name: item for item in callable_now}
+        sections: list[str] = []
+        used = 0
+        budget = COMPACTION_DISCOVERED_TOOLS_MAX_TOKENS
+        recovered_groups: list[str] = []
+        for group in groups:
+            group_tools = [item for item in callable_now if item.group == group]
+            if not group_tools:
+                continue
+            block = _group_text(group, group_tools)
+            cost = count_tokens(block) + 4
+            if used + cost > budget:
+                continue
+            sections.append(block)
+            used += cost
+            recovered_groups.append(group)
+        if recovered_groups:
+            if commit:
+                grant.loaded_groups.update(recovered_groups)
+                grant.prior_loaded_groups.difference_update(recovered_groups)
+            elif pending_out is not None:
+                pending_out.extend(recovered_groups)
+
+        cap_blocks: list[str] = []
+        for tool_name in discovered:
+            cap = by_name.get(tool_name)
+            if cap is None or cap.group:
+                continue
+            entry = json.dumps(_definition(cap), ensure_ascii=False)
+            cost = count_tokens(entry) + 4
+            if used + cost > budget:
+                continue
+            cap_blocks.append(entry)
+            used += cost
+        if cap_blocks:
+            sections.append(
+                "Previously discovered plugin/MCP capabilities (invoke via capability_call):\n"
+                + "\n".join(cap_blocks)
+            )
+        if not sections:
+            return None
+        return "\n\n".join(sections)
+
+    def commit_compaction_recovery(self, commission_id: str, groups: list[str] | tuple[str, ...]) -> None:
+        """Commit staged recovered lazy groups after the runtime confirms applying the recovery block."""
+        if not groups:
+            return
+        grant = next((g for g in self._grants.values() if g.commission_id == commission_id), None)
+        if grant is None or grant.reads_only:
+            return
+        valid = [g for g in groups if g in grant.prior_loaded_groups and g not in grant.mounted_groups]
+        if valid:
+            grant.loaded_groups.update(valid)
+            grant.prior_loaded_groups.difference_update(valid)
 
     @staticmethod
     def _offered(grant: Grant, capabilities: list[Capability]) -> list[Capability]:
@@ -1180,6 +1333,8 @@ class CapabilityGateway:
             return _text("this commission is no longer under way", error=True)
         group = capability.group
         if not group or capability.tool_name in grant.declared_devices or _in_hand(grant, group, reply):
+            if not group:
+                self._remember_discovered(grant, capability.tool_name)
             return await self._call_capability(commission, capability, arguments)
         # A tool of a group the task agent did not have in hand when it
         # wrote this call: how the group is used has not been read, and but
@@ -1302,7 +1457,7 @@ class CapabilityGateway:
     async def _search(self, grant: Grant, query: str) -> str:
         from config.nekopower_settings import GATEWAY_RESULT_MAX_TOKENS, GATEWAY_SEARCH_RESULTS
         from config.prompts.prompts_nekopower_builtin import BUILTIN_GROUP_SUMMARIES, TOOL_GROUP_POINTER
-        from utils.tokenize import truncate_to_tokens
+        from utils.tokenize import count_tokens, truncate_to_tokens
 
         capabilities = self._offered(grant, await self._registry.callable_by_task_agents())
         off = await self._requestable_off_capabilities(grant, capabilities)
@@ -1335,10 +1490,63 @@ class CapabilityGateway:
             said = [_group_name(group), BUILTIN_GROUP_SUMMARIES[group]]
             said.extend(f"{item.tool_name} {item.description}" for item in tools)
             searched.append(" ".join(said))
-        ranked = sorted(zip(bm25_scores(query, searched), found, strict=True), key=lambda pair: pair[0], reverse=True)
-        matches = [item for score, item in ranked if score > 0][:GATEWAY_SEARCH_RESULTS]
+
+        raw_query = query.strip()
+        matches: list[Capability | str] = []
+        if raw_query.lower().startswith("select:"):
+            wanted_names = [part.strip().lower() for part in raw_query[7:].split(",") if part.strip()]
+            for wanted in wanted_names:
+                for item in found:
+                    key = _group_name(item).lower() if isinstance(item, str) else item.tool_name.lower()
+                    if key == wanted and item not in matches:
+                        matches.append(item)
+            matches = matches[:GATEWAY_SEARCH_RESULTS]
+        else:
+            # Support exact capability name boost and required `+term` tokens without
+            # changing the capability_search schema.
+            tokens = raw_query.split()
+            required_terms = [tok[1:].lower() for tok in tokens if tok.startswith("+") and len(tok) > 1]
+            bm25_query = " ".join(tok[1:] if tok.startswith("+") else tok for tok in tokens)
+            exact_hits: list[Capability | str] = []
+            low_query = raw_query.lower()
+            if low_query:
+                for item in found:
+                    key = _group_name(item).lower() if isinstance(item, str) else item.tool_name.lower()
+                    if key == low_query:
+                        exact_hits.append(item)
+            scores = bm25_scores(bm25_query, searched)
+            ranked = sorted(
+                zip(scores, found, searched, strict=True),
+                key=lambda triple: triple[0],
+                reverse=True,
+            )
+            matches.extend(exact_hits)
+            for score, item, corpus in ranked:
+                if item in matches:
+                    continue
+                if required_terms:
+                    corpus_low = corpus.lower()
+                    if not all(term in corpus_low for term in required_terms):
+                        continue
+                    if score <= 0 and not bm25_query.strip():
+                        pass
+                elif score <= 0:
+                    continue
+                matches.append(item)
+                if len(matches) >= GATEWAY_SEARCH_RESULTS:
+                    break
+            if required_terms and not matches:
+                # Required `+term` matched corpus even if BM25 gave 0 (e.g. single exact token).
+                for _score, item, corpus in ranked:
+                    if all(term in corpus.lower() for term in required_terms):
+                        matches.append(item)
+                        if len(matches) >= GATEWAY_SEARCH_RESULTS:
+                            break
         if not matches:
             return f"No capability matches {query!r}." + note
+        for item in matches:
+            if not isinstance(item, str):
+                self._remember_discovered(grant, item.tool_name)
         blocks = [
             TOOL_GROUP_POINTER.format(
                 name=_group_name(item), summary=BUILTIN_GROUP_SUMMARIES[item], search_tool=SEARCH_TOOL
@@ -1349,7 +1557,41 @@ class CapabilityGateway:
         ]
         if note and self._off_matches(off, query):
             blocks.append(note.strip())
-        return truncate_to_tokens("\n".join(blocks), GATEWAY_RESULT_MAX_TOKENS)
+
+        # Atomic JSON packing: never slice a JSON capability definition mid-object.
+        packed: list[str] = []
+        used = 0
+        omitted_count = 0
+        for idx, block in enumerate(blocks):
+            block_tokens = count_tokens(block) + (1 if packed else 0)
+            if packed and used + block_tokens > GATEWAY_RESULT_MAX_TOKENS:
+                omitted_count = len(blocks) - idx
+                break
+            if not packed and block_tokens > GATEWAY_RESULT_MAX_TOKENS:
+                item = matches[idx]
+                if not isinstance(item, str):
+                    # Emit a valid compact JSON summary instead of slicing the JSON mid-object.
+                    full_def = _definition(item)
+                    compact_obj = {
+                        "name": full_def.get("name", ""),
+                        "description": truncate_to_tokens(str(full_def.get("description", "")), max(32, GATEWAY_RESULT_MAX_TOKENS // 3)),
+                        "inputSchema_omitted": True,
+                        "note": "Full inputSchema exceeded search result budget; call with minimal required args or inspect source.",
+                    }
+                    compact_block = json.dumps(compact_obj, ensure_ascii=False)
+                else:
+                    compact_block = truncate_to_tokens(block, GATEWAY_RESULT_MAX_TOKENS)
+                packed.append(compact_block)
+                used += count_tokens(compact_block)
+                omitted_count = len(blocks) - idx - 1
+                break
+            packed.append(block)
+            used += block_tokens
+        if omitted_count > 0:
+            footer = f"({omitted_count} more matching capabilities omitted to fit budget; narrow your query.)"
+            if used + count_tokens(footer) + 1 <= GATEWAY_RESULT_MAX_TOKENS:
+                packed.append(footer)
+        return "\n".join(packed)
 
     def _off_matches(self, off: list[str], query: str) -> bool:
         """Whether a query is about one of the switched-off things that may be asked for.
@@ -1757,11 +1999,12 @@ class CapabilityGateway:
         ):
             return
         key = _call_key(capability.id, arguments)
-        cleared = await self._permit(commission, capability)
+        cleared = await self._permit(commission, capability, arguments)
         cleared.device_group = group
         if self._by_commission.get(commission_id) is not grant:
             # The token was taken back while the user was asked: no call will come for it.
             self._permissions.release_grant(cleared.grant_id)
+            self._permissions.release_grant(cleared.extra_grant_id)
             if cleared.agreement is not None:
                 self._registry.browser_reopen_agreement_over(cleared.agreement)
             return
@@ -1778,6 +2021,7 @@ class CapabilityGateway:
         if cleared is None:
             return
         self._permissions.release_grant(cleared.grant_id)
+        self._permissions.release_grant(cleared.extra_grant_id)
         if cleared.expiry is not None:
             # Its time is not to run out on whatever is ruled on for the same call next.
             cleared.expiry.cancel()
@@ -1795,8 +2039,11 @@ class CapabilityGateway:
             cleared.expiry.cancel()
         return cleared
 
-    async def _permit(self, commission: Commission, capability: Capability) -> _Cleared:
+    async def _permit(
+        self, commission: Commission, capability: Capability, arguments: dict[str, Any] | None = None
+    ) -> _Cleared:
         """Decide whether a call may be carried out, asking the user where the settings say so."""
+        is_browser = capability.kind == KIND_BUILTIN and capability.group == BUILTIN_GROUP_BROWSER
         decision = await self._permissions.check(
             commission.id,
             capability.permission,
@@ -1804,6 +2051,7 @@ class CapabilityGateway:
             scope=GrantScope(capability.kind, capability.group or capability.id),
             hold_once=True,
             detail={"tool": capability.tool_name, "capability": capability.id, "title": capability.title},
+            allow_on_auto=self._registry.browser_open_for_reuse if is_browser else None,
         )
         if not decision.allow:
             await self._ledger.append_event(
@@ -1811,17 +2059,69 @@ class CapabilityGateway:
             )
             reason = {DENIED_BY_SETTINGS: "settings", DENIED_BY_USER: "user"}.get(decision.reason, "no_approval")
             return _Cleared(refusal=_text(decision.reason or "permission denied", error=True), reason=reason)
-        if capability.kind == KIND_BUILTIN and capability.group == BUILTIN_GROUP_BROWSER:
+        extra_grant_id: str | None = None
+        resolved_upload_path: str | None = None
+        upload_outside = False
+        if capability.kind == KIND_BUILTIN and capability.tool_name in _UPLOAD_TOOL_NAMES and arguments:
+            raw_path = arguments.get("filePath")
+            if isinstance(raw_path, str) and raw_path.strip():
+                resolved, outside = await asyncio.to_thread(_resolve_upload_path, raw_path, commission.workdir)
+                resolved_upload_path = resolved
+                upload_outside = outside
+                if outside:
+                    try:
+                        upload_decision = await self._permissions.check(
+                            commission.id,
+                            "outside_read",
+                            scope=GrantScope(capability.kind, capability.group or capability.id),
+                            hold_once=True,
+                            detail={
+                                "tool": capability.tool_name,
+                                "capability": capability.id,
+                                "title": capability.title,
+                                "path": resolved,
+                            },
+                        )
+                    except BaseException:
+                        self._permissions.release_grant(decision.grant_id)
+                        raise
+                    if not upload_decision.allow:
+                        self._permissions.release_grant(decision.grant_id)
+                        await self._ledger.append_event(
+                            commission.id,
+                            "capability_denied",
+                            {"capability": capability.id, "reason": upload_decision.reason},
+                        )
+                        reason = {DENIED_BY_SETTINGS: "settings", DENIED_BY_USER: "user"}.get(
+                            upload_decision.reason, "no_approval"
+                        )
+                        return _Cleared(
+                            refusal=_text(upload_decision.reason or "permission denied", error=True), reason=reason
+                        )
+                    extra_grant_id = upload_decision.grant_id
+        if is_browser:
             try:
                 refusal, agreement = await self._ask_before_reopening(commission, capability, just_asked=decision.asked)
             except BaseException:
                 self._permissions.release_grant(decision.grant_id)
+                self._permissions.release_grant(extra_grant_id)
                 raise
             return _Cleared(
-                refusal=refusal, agreement=agreement, reason="browser_reopen" if refusal else None,
+                refusal=refusal,
+                agreement=agreement,
+                reason="browser_reopen" if refusal else None,
                 grant_id=decision.grant_id,
+                extra_grant_id=extra_grant_id,
+                resolved_upload_path=resolved_upload_path,
+                upload_outside=upload_outside,
+                reused_open_browser=decision.reused and agreement is None,
             )
-        return _Cleared(grant_id=decision.grant_id)
+        return _Cleared(
+            grant_id=decision.grant_id,
+            extra_grant_id=extra_grant_id,
+            resolved_upload_path=resolved_upload_path,
+            upload_outside=upload_outside,
+        )
 
     async def _call_capability(
         self, commission: Commission, capability: Capability, arguments: dict[str, Any]
@@ -1842,21 +2142,81 @@ class CapabilityGateway:
         # Ruled on before the call was made (``clear_call``), or now.
         permitted = self._take_cleared(commission.id, capability.id, arguments)
         if permitted is None:
-            permitted = await self._permit(commission, capability)
+            permitted = await self._permit(commission, capability, arguments)
         record.grant_id = self._permissions.authorization_ref(permitted.grant_id)
         try:
             return await self._run_permitted(commission, capability, arguments, record, permitted)
         finally:
             self._permissions.release_grant(permitted.grant_id)
+            self._permissions.release_grant(permitted.extra_grant_id)
+
+    async def _refuse_if_browser_closed(
+        self, commission: Commission, capability: Capability, record: call_audit.Call
+    ) -> dict[str, Any] | None:
+        if self._registry.browser_open_for_reuse():
+            return None
+        if self._registry.browser_closed_by_user():
+            reason, message = "browser_reopen", BROWSER_CLOSED_BY_USER
+        else:
+            reason, message = "browser_closed", BROWSER_NO_LONGER_OPEN
+        await self._ledger.append_event(
+            commission.id, "capability_denied", {"capability": capability.id, "reason": reason}
+        )
+        record.status, record.reason = "denied", reason
+        return _text(message, error=True)
+
+    async def _cap_gateway_text(
+        self, commission: Commission, label: str, text: str, max_tokens: int
+    ) -> str:
+        """Bound gateway result text to ``max_tokens``, spilling full output when the session has an outputs dir."""
+        from pathlib import Path
+        from config.prompts import prompts_nekopower as runtime_texts
+        from nekopower.runtime.tools.base import SpillStore
+        from utils.tokenize import count_tokens, truncate_to_tokens
+
+        if count_tokens(text) <= max_tokens:
+            return text
+        session_dir: str | None = None
+        if commission.session_id:
+            try:
+                sess = await self._ledger.get_session(commission.session_id)
+                if sess is not None and sess.session_dir:
+                    session_dir = sess.session_dir
+            except Exception:  # noqa: BLE001 - best-effort spill lookup
+                session_dir = None
+        if session_dir:
+            def _write_spill() -> str | None:
+                try:
+                    root = Path(session_dir)
+                    if not root.is_dir():
+                        return None
+                    saved = SpillStore(root / "outputs").save(label, text)
+                    return str(saved) if saved is not None else None
+                except OSError:
+                    # Fall back to inline truncation if session_dir cannot be stat'd or written.
+                    return None
+
+            saved_path = await asyncio.to_thread(_write_spill)
+            if saved_path is not None:
+                total_bytes = len(text.encode("utf-8", errors="replace"))
+                sample_notice = runtime_texts.spill_notice(total_bytes, saved_path)
+                notice_tokens = count_tokens(sample_notice) + 8
+                head_budget = max(64, max_tokens - notice_tokens)
+                kept = truncate_to_tokens(text, head_budget)
+                omitted = max(0, total_bytes - len(kept.encode("utf-8", errors="replace")))
+                return f"{kept}\n\n{runtime_texts.spill_notice(omitted, saved_path)}"
+        return truncate_to_tokens(text, max_tokens)
 
     async def _run_permitted(
         self, commission: Commission, capability: Capability, arguments: dict[str, Any],
         record: call_audit.Call, permitted: _Cleared,
     ) -> dict[str, Any]:
         from config.nekopower_settings import GATEWAY_RESULT_MAX_TOKENS
-        from utils.tokenize import truncate_to_tokens
 
-        if permitted.refusal is None and not self._permissions.grant_active(permitted.grant_id):
+        grants_ok = self._permissions.grant_active(permitted.grant_id) and (
+            permitted.extra_grant_id is None or self._permissions.grant_active(permitted.extra_grant_id)
+        )
+        if permitted.refusal is None and not grants_ok:
             # Allowed a moment ago, forbidden by the settings since: a deny
             # set meanwhile wins, as it does over an answer. Nobody is asked again.
             if permitted.agreement is not None:
@@ -1869,22 +2229,66 @@ class CapabilityGateway:
         if permitted.refusal is not None:
             record.status, record.reason = "denied", permitted.reason
             return permitted.refusal
+        if permitted.reused_open_browser:
+            closed = await self._refuse_if_browser_closed(commission, capability, record)
+            if closed is not None:
+                return closed
 
         if capability.kind == KIND_BUILTIN:
+            call_args = arguments
+            if capability.tool_name in _UPLOAD_TOOL_NAMES:
+                raw_path = arguments.get("filePath")
+                if isinstance(raw_path, str) and raw_path.strip():
+                    current_resolved, current_outside = await asyncio.to_thread(
+                        _resolve_upload_path, raw_path, commission.workdir
+                    )
+                    target_changed = (
+                        permitted.resolved_upload_path is not None
+                        and current_resolved != permitted.resolved_upload_path
+                    )
+                    missing_outside_grant = current_outside and permitted.extra_grant_id is None
+                    if target_changed or missing_outside_grant:
+                        if permitted.agreement is not None:
+                            self._registry.browser_reopen_agreement_over(permitted.agreement)
+                        await self._ledger.append_event(
+                            commission.id,
+                            "capability_denied",
+                            {"capability": capability.id, "reason": "upload_target_changed"},
+                        )
+                        record.status, record.reason = "denied", "upload_target_changed"
+                        return _text(
+                            "The upload file target changed after approval; nothing was uploaded.",
+                            error=True,
+                        )
+                    call_args = {**arguments, "filePath": permitted.resolved_upload_path or current_resolved}
             if permitted.agreement is not None:
                 try:
                     # What the user agreed to is this call opening the
                     # browser: the agreement goes with it, and no other
                     # call opens the browser on the strength of it.
                     return await self._call_builtin(
-                        commission, capability, arguments, record, permitted.grant_id, reopen_agreement=permitted.agreement
+                        commission,
+                        capability,
+                        call_args,
+                        record,
+                        permitted.grant_id,
+                        extra_grant_id=permitted.extra_grant_id,
+                        reopen_agreement=permitted.agreement,
                     )
                 finally:
                     # Should it have ended before it got to the browser
                     # (stopped, or the browser stayed in use by another
                     # task): the agreement ends with it.
                     self._registry.browser_reopen_agreement_over(permitted.agreement)
-            return await self._call_builtin(commission, capability, arguments, record, permitted.grant_id)
+            return await self._call_builtin(
+                commission,
+                capability,
+                call_args,
+                record,
+                permitted.grant_id,
+                extra_grant_id=permitted.extra_grant_id,
+                require_open=permitted.reused_open_browser,
+            )
 
         async def run_created(run_id: str) -> None:
             await self._ledger.append_event(
@@ -1920,7 +2324,12 @@ class CapabilityGateway:
             {"run_id": outcome.run_id, "status": outcome.status, "result": terminal, "via": "gateway"},
         )
         if terminal == "failed":
-            return _text(truncate_to_tokens(text or str(outcome.error or "failed"), GATEWAY_RESULT_MAX_TOKENS), error=True)
+            return _text(
+                await self._cap_gateway_text(
+                    commission, f"{capability.tool_name}-err", text or str(outcome.error or "failed"), GATEWAY_RESULT_MAX_TOKENS
+                ),
+                error=True,
+            )
         if entry is not None and llm_result_fields(entry) is None and outcome.data is not None:
             # The entry does not say which fields a model should read; a
             # task agent gets the data itself so it can go on working with it.
@@ -1941,7 +2350,7 @@ class CapabilityGateway:
                 )
         elif isinstance(outcome.data, dict) and outcome.data.get("deferred") is True:
             text = "[Accepted; the plugin completes this later on its own.]\n" + text
-        return _text(truncate_to_tokens(text, GATEWAY_RESULT_MAX_TOKENS))
+        return _text(await self._cap_gateway_text(commission, capability.tool_name, text, GATEWAY_RESULT_MAX_TOKENS))
 
     async def _confirm_with_user(self, commission: Commission, capability: Capability, text: str) -> str | None:
         """Put a plugin's request for confirmation to the user; return the answer, or None if it cannot be asked.
@@ -2021,8 +2430,16 @@ class CapabilityGateway:
         return None, self._registry.browser_reopen_agreed()
 
     async def _call_builtin(
-        self, commission: Commission, capability: Capability, arguments: dict[str, Any],
-        record: call_audit.Call, grant_id: str | None, *, reopen_agreement: Any = None
+        self,
+        commission: Commission,
+        capability: Capability,
+        arguments: dict[str, Any],
+        record: call_audit.Call,
+        grant_id: str | None,
+        *,
+        extra_grant_id: str | None = None,
+        reopen_agreement: Any = None,
+        require_open: bool = False,
     ) -> dict[str, Any]:
         """Carry out one call of a built-in tool for a commission.
 
@@ -2031,7 +2448,11 @@ class CapabilityGateway:
         enclosing host call records the device identifier and outcome.
         """
         from config.nekopower_settings import GATEWAY_RESULT_MAX_TOKENS
-        from utils.tokenize import truncate_to_tokens
+
+        def grants_active() -> bool:
+            return self._permissions.grant_active(grant_id) and (
+                extra_grant_id is None or self._permissions.grant_active(extra_grant_id)
+            )
 
         group = capability.group or ""
         claim = object()
@@ -2056,17 +2477,31 @@ class CapabilityGateway:
                 if current is None or current.status != "working":
                     self._leases.release(commission.id)
                     return _text("this commission is no longer under way", error=True)
-            if not self._permissions.grant_active(grant_id):
+            if not grants_active():
                 record.status, record.reason = "denied", "settings"
                 return _text(DENIED_BY_SETTINGS, error=True)
+            if require_open:
+                closed = await self._refuse_if_browser_closed(commission, capability, record)
+                if closed is not None:
+                    return closed
             keep = True
             try:
                 grant = self._by_commission.get(commission.id)
                 if grant is not None and group in grant.active_groups:
                     grant.used_groups.add(group)
+                owner = (
+                    self._leases.team_of(group, commission.id)
+                    if (self._leases is not None and group)
+                    else None
+                ) or commission.id
                 outcome = await self._registry.run_builtin(
-                    capability, commission_id=commission.id, arguments=arguments, reopen_agreement=reopen_agreement,
-                    still_allowed=lambda: self._permissions.grant_active(grant_id),
+                    capability,
+                    commission_id=commission.id,
+                    arguments=arguments,
+                    reopen_agreement=reopen_agreement,
+                    still_allowed=grants_active,
+                    require_open=require_open,
+                    owner=owner,
                 )
             except asyncio.CancelledError:
                 # The device may have started. Its run returns the lease once the worker stops.
@@ -2074,13 +2509,32 @@ class CapabilityGateway:
             except Exception as exc:  # noqa: BLE001 - the task agent is told and decides how to go on
                 logger.exception("built-in tool %s failed", capability.id)
                 return _text(f"{capability.tool_name} failed: {type(exc).__name__}", error=True)
-            if not outcome.success and outcome.text == "permission denied":
+            if not outcome.success and outcome.denied_reason == "settings":
                 keep = False
                 record.status, record.reason = "denied", "settings"
+            elif not outcome.success and outcome.denied_reason == "browser_closed":
+                keep = False
+                record.status, record.reason = "denied", "browser_closed"
+                await self._ledger.append_event(
+                    commission.id, "capability_denied", {"capability": capability.id, "reason": "browser_closed"}
+                )
+            elif require_open and not outcome.success and outcome.denied_reason == "browser_reopen":
+                keep = False
+                record.status, record.reason = "denied", "browser_reopen"
+                await self._ledger.append_event(
+                    commission.id, "capability_denied", {"capability": capability.id, "reason": "browser_reopen"}
+                )
+            elif not outcome.success and outcome.text == BROWSER_CLOSED_DURING_CALL_BY_USER:
+                keep = False
         finally:
             if self._leases is not None and group:
                 self._leases.finish_claim(group, commission.id, claim, keep=keep)
-        text = truncate_to_tokens(outcome.text or ("done" if outcome.success else "failed"), GATEWAY_RESULT_MAX_TOKENS)
+        text = await self._cap_gateway_text(
+            commission,
+            capability.tool_name,
+            outcome.text or ("done" if outcome.success else "failed"),
+            GATEWAY_RESULT_MAX_TOKENS,
+        )
         if not outcome.images:
             return _text(text, error=not outcome.success)
         grant = self._by_commission.get(commission.id)

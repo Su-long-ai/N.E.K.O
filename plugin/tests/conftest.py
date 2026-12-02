@@ -35,6 +35,14 @@ from tests.storage_root_env_guard import (  # noqa: E402
     pytest_sessionstart,  # noqa: F401
 )
 
+# xdist crash guard (tests/xdist_crash_guard.py): with --max-worker-restart 0 (Windows CI), a
+# worker that crashes before reporting its collection would otherwise end the run green with no
+# test run. Hooks are discovered by name; the import has no explicit call site but is not dead code.
+from tests.xdist_crash_guard import (  # noqa: E402
+    pytest_sessionfinish,  # noqa: F401
+    pytest_testnodedown,  # noqa: F401
+)
+
 import asyncio.events as _events
 import os
 from collections.abc import AsyncIterator
@@ -50,6 +58,16 @@ from plugin.server.routes.health import router as health_router
 from plugin.server.routes.metrics import router as metrics_router
 from plugin.server.routes.runs import router as runs_router
 
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # Real-data write guard (tests/real_data_write_guard.py): a test that tries to write
+    # into this machine's real N.E.K.O directories fails with the path and the stack.
+    # Registered as a plugin object: the pytest_runtest_* names in this conftest are taken
+    # by the guards imported above, and a second hook of the same name would replace them.
+    from tests import real_data_write_guard
+
+    real_data_write_guard.register(config)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

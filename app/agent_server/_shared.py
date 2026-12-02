@@ -36,10 +36,12 @@ from typing import Dict, Any, Optional, ClassVar
 
 from fastapi import FastAPI
 
-from utils.logger_config import setup_logging, ThrottledLogger
+from utils.logger_config import install_httpx_filter, setup_logging, ThrottledLogger
 
 # Configure logging as early as possible so import-time failures are persisted.
 logger, log_config = setup_logging(service_name="Agent", log_level=logging.INFO)
+# Same httpx log filter as Main and the plugin process (idempotent per process).
+install_httpx_filter()
 
 from main_logic.agent_event_bus import AgentServerEventBridge
 
@@ -65,10 +67,11 @@ class Modules:
     # status snapshot use; nothing is "analyzed" any more.
     analyzer_enabled: bool = False
     analyzer_profile: Dict[str, Any] = {}
-    # Monotonic intent generation of the browser switch. A background close
+    # Monotonic intent generation of each browser switch. A background close
     # may finish after a quick re-enable, but must not overwrite the newer
     # ready capability state.
     browser_use_lifecycle_seq: int = 0
+    headless_browser_lifecycle_seq: int = 0
     # Generation of the keyboard-and-mouse switch: bumped by every request
     # that sets it. A request that waited for the check of the keyboard and
     # mouse writes its answer only while it is still the latest one.
@@ -77,6 +80,7 @@ class Modules:
     agent_flags: Dict[str, Any] = {
         "computer_use_enabled": False,
         "browser_use_enabled": False,
+        "headless_browser_enabled": False,
         "user_plugin_enabled": False,
     }
     # Notification queue for frontend (one-time messages)
@@ -92,6 +96,7 @@ class Modules:
     capability_cache: Dict[str, Dict[str, Any]] = {
         "computer_use": {"ready": False, "reason": ""},
         "browser_use": {"ready": False, "reason": ""},
+        "headless_browser": {"ready": False, "reason": ""},
         "user_plugin": {"ready": False, "reason": ""},
     }
     _background_tasks: ClassVar[set] = set()

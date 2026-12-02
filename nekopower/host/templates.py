@@ -15,7 +15,9 @@
 """Presets of task agent sessions: the built-in ones and the user's template files.
 
 Every session has a preset (``ledger.Session.preset``), set when it is made
-and never changed. A preset is a ``Template``: one sentence that says when
+and changed afterwards only for a member of a project or a session of one
+commission (``TaskAgentManager.change_duty``): what such a session may do
+and is told is the new preset's from its next start. A preset is a ``Template``: one sentence that says when
 it is used, what a session of it is told of its role, and what it is opened
 without. Six come with the program (``PRESETS``):
 
@@ -35,9 +37,11 @@ without. Six come with the program (``PRESETS``):
   agent space keeps: it judges with nothing but the work before it. It is
   told the user's rules like every session (``TaskAgentSpace.brief``).
 
-A session whose preset withholds a tool, or caps its requests, is opened in
-the built-in runtime (``Template.needs_builtin``): dsh has file and command
-tools of its own, which the host cannot keep from a session there.
+A session whose preset withholds a tool is held to it for certain in the
+built-in runtime only (``Template.needs_builtin``): dsh has file and command
+tools of its own, which the host cannot keep from a session there. In dsh
+such a session is told its role and not to use those tools, and is opened
+without the host's own tools its preset withholds; that is all that holds it.
 
 Withholding the tools that write files is not a sandbox. A preset that
 keeps the shell (the inspector, or a template with ``writes: none`` alone)
@@ -123,7 +127,9 @@ MODELS: tuple[str, ...] = ("agent", "inherit", "advanced")
 # say what it saw (an inspector in a team, a scout that watches something
 # and wakes itself to look again). A copy is without them for another
 # reason: it answers once and is done with.
-READ_ONLY_WITHHELD: tuple[str, ...] = ("write", "edit", "bash", "pwsh", "capability_call", "note_lesson", "subagent")
+READ_ONLY_WITHHELD: tuple[str, ...] = (
+    "write", "edit", "bash", "pwsh", "monitor", "capability_call", "note_lesson", "subagent",
+)
 _WRITES_NONE_WITHHELD: tuple[str, ...] = ("write", "edit")
 _MEMORY_NONE_WITHHELD: tuple[str, ...] = ("note_lesson",)
 # A session reports through it: one without it could not end a commission.
@@ -137,7 +143,7 @@ NOT_FOR_CHILDREN: frozenset[str] = frozenset({"boss", "general"})
 # a file and what runs a command. It keeps what reads and searches (it has
 # to understand the work to hand it out), what reaches other sessions, and
 # what starts task agents and hands a commission over.
-LEADER_WITHHELD: tuple[str, ...] = ("write", "edit", "bash", "pwsh")
+LEADER_WITHHELD: tuple[str, ...] = ("write", "edit", "bash", "pwsh", "monitor")
 
 _FIELDS: frozenset[str] = frozenset(
     {
@@ -225,7 +231,7 @@ class Template:
         one. (The built-in inspector keeps the shell to run checks, and
         so counts.)
         """
-        return not {"write", "edit", "bash", "pwsh"} <= self.withheld()
+        return not {"write", "edit", "bash", "pwsh", "monitor"} <= self.withheld()
 
     def under(self, starter: Template) -> Template:
         """Return this preset as a task agent has it that a session of ``starter`` started.
@@ -264,13 +270,15 @@ class Template:
 
     @property
     def needs_builtin(self) -> bool:
-        """Whether its sessions are opened in the built-in runtime, whatever else would be chosen.
+        """Whether the host holds its sessions to it in the built-in runtime only.
 
-        dsh has tools of its own that write files and run commands, and
-        makes its model requests by itself: the host can neither keep a
-        tool from a session there nor count its requests. A preset that
-        withholds a tool or caps the requests is held to only where the
-        host opens the session itself.
+        Not where they run: dsh has tools of its own that write files and
+        run commands, and makes its model requests by itself, so the host
+        can neither keep a tool from a session there nor count its
+        requests. A session of such a preset is opened in dsh like any
+        other all the same, where it is held to its preset by what it is
+        told (``TaskAgentManager._start``); only one whose requests are
+        capped is not opened there.
         """
         return bool(self.withheld()) or self.max_requests is not None
 
@@ -320,6 +328,13 @@ class Listed:
             "writes": found.writes if found else None,
             "memory": found.memory if found else None,
             "model": found.model if found else None,
+            # Whether its sessions can change files, with a tool or through the shell
+            # (``Template.changes_files``): what a page warns of before a session is made one.
+            "changes_files": found.changes_files if found else None,
+            # Whether its sessions are held to it for certain in the built-in runtime only
+            # (``Template.needs_builtin``): one that was begun in dsh stays there when it is
+            # made one, held to it by what it is told, which a page says before it is.
+            "needs_builtin": found.needs_builtin if found else None,
             "valid": found is not None,
             "error": self.error,
         }
@@ -370,10 +385,16 @@ def builtin_templates() -> dict[str, Template]:
 
 
 def known_tools() -> frozenset[str]:
-    """Return the names of the tools a template may withhold: every tool a session can be offered."""
-    from nekopower.runtime.tools import tool_schemas
+    """Return the names of the tools a template may withhold: every tool a session can be offered.
 
-    return frozenset(tool_schemas()) | frozenset(_GATEWAY_TOOLS)
+    Those reached through ``more_tools`` as well, by their own names, and
+    a whole group of them by the group's.
+    """
+    from config.prompts.prompts_nekopower_tools import ON_DEMAND_GROUPS
+    from nekopower.runtime.tools import tool_schemas
+    from nekopower.runtime.tools.host_tools import on_demand_tools
+
+    return frozenset(tool_schemas()) | frozenset(on_demand_tools()) | frozenset(ON_DEMAND_GROUPS) | frozenset(_GATEWAY_TOOLS)
 
 
 def _one_line(value: Any) -> str:
